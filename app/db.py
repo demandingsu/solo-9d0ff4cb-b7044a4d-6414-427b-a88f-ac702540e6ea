@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Sequence
 
+from .rebook import RescueSpec
 from .scheduler import ConnectionSpec, TripSpec
 
 SCHEMA = """
@@ -35,7 +36,38 @@ CREATE TABLE IF NOT EXISTS actual_departures (
     minute      INTEGER NOT NULL,
     recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS rescues (
+    rescue_id        TEXT PRIMARY KEY,
+    departure_minute INTEGER NOT NULL CHECK (departure_minute >= 0),
+    seats            INTEGER NOT NULL CHECK (seats > 0),
+    position         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rebookings (
+    group_id      TEXT PRIMARY KEY,
+    connection_id TEXT NOT NULL,
+    headcount     INTEGER NOT NULL CHECK (headcount > 0),
+    fingerprint   TEXT NOT NULL,
+    rescue_id     TEXT NOT NULL REFERENCES rescues(rescue_id) ON DELETE CASCADE,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS night_meta (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL
+);
 """
+
+
+@dataclass(frozen=True)
+class RebookingRow:
+    group_id: str
+    connection_id: str
+    headcount: int
+    fingerprint: str
+    rescue_id: str
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -153,8 +185,15 @@ def replace_night(
     conn: sqlite3.Connection,
     trips: Sequence[TripSpec],
     connections: Sequence[ConnectionSpec],
+    rescues: Sequence[RescueSpec] = (),
 ) -> None:
-    """整体替换班次与接驳（调用方保证事务与“实发保护”检查）。"""
+    """整体替换班次与接驳（调用方保证事务与“实发保护”检查）。
+
+    重录会一并清掉救援车、改签与占座，并把当晚版本号 +1，
+    使任何在途改签批次的乐观校验失败、要求重试。
+    """
+    conn.execute("DELETE FROM rebookings")
+    conn.execute("DELETE FROM rescues")
     conn.execute("DELETE FROM actual_departures")
     conn.execute("DELETE FROM connections")
     conn.execute("DELETE FROM trips")
@@ -181,12 +220,99 @@ def replace_night(
             for i, conn_spec in enumerate(connections)
         ],
     )
+    conn.executemany(
+        "INSERT INTO rescues (rescue_id, departure_minute, seats, position) "
+        "VALUES (?, ?, ?, ?)",
+        [
+            (rescue.rescue_id, rescue.departure_minute, rescue.seats, i)
+            for i, rescue in enumerate(rescues)
+        ],
+    )
+    _bump_night_version(conn)
 
 
 def clear_night(conn: sqlite3.Connection) -> None:
+    """清空当晚，同时清掉旧改签与占座，并推进版本号。"""
+    conn.execute("DELETE FROM rebookings")
+    conn.execute("DELETE FROM rescues")
     conn.execute("DELETE FROM actual_departures")
     conn.execute("DELETE FROM connections")
     conn.execute("DELETE FROM trips")
+    _bump_night_version(conn)
+
+
+def _bump_night_version(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO night_meta (id, version) VALUES (1, 1) "
+        "ON CONFLICT(id) DO UPDATE SET version = version + 1"
+    )
+
+
+def get_night_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT version FROM night_meta WHERE id = 1").fetchone()
+    return 0 if row is None else row["version"]
+
+
+def load_rescues(conn: sqlite3.Connection) -> list[RescueSpec]:
+    rows = conn.execute(
+        "SELECT rescue_id, departure_minute, seats FROM rescues ORDER BY position"
+    ).fetchall()
+    return [
+        RescueSpec(
+            rescue_id=row["rescue_id"],
+            departure_minute=row["departure_minute"],
+            seats=row["seats"],
+        )
+        for row in rows
+    ]
+
+
+def load_rebookings(conn: sqlite3.Connection) -> list[RebookingRow]:
+    rows = conn.execute(
+        "SELECT group_id, connection_id, headcount, fingerprint, rescue_id, created_at "
+        "FROM rebookings ORDER BY group_id"
+    ).fetchall()
+    return [
+        RebookingRow(
+            group_id=row["group_id"],
+            connection_id=row["connection_id"],
+            headcount=row["headcount"],
+            fingerprint=row["fingerprint"],
+            rescue_id=row["rescue_id"],
+            created_at=row["created_at"],
+        )
+        for row in rows
+    ]
+
+
+def rescue_occupancy(conn: sqlite3.Connection) -> dict[str, int]:
+    """每趟救援车已占用的座位（历史改签 + 同批重放组都在这张表里）。"""
+    rows = conn.execute(
+        "SELECT rescue_id, COALESCE(SUM(headcount), 0) AS used "
+        "FROM rebookings GROUP BY rescue_id"
+    ).fetchall()
+    return {row["rescue_id"]: row["used"] for row in rows}
+
+
+def insert_rebookings(
+    conn: sqlite3.Connection, rows: Sequence[RebookingRow]
+) -> None:
+    conn.executemany(
+        "INSERT INTO rebookings "
+        "(group_id, connection_id, headcount, fingerprint, rescue_id, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (
+                row.group_id,
+                row.connection_id,
+                row.headcount,
+                row.fingerprint,
+                row.rescue_id,
+                row.created_at,
+            )
+            for row in rows
+        ],
+    )
 
 
 def record_actual(conn: sqlite3.Connection, trip_id: str, minute: int) -> bool:

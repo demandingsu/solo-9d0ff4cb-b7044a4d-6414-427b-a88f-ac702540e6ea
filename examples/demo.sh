@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 端到端演示：录入 -> 报实发 -> 查留车指令（含待核与取舍）。
+# 端到端演示：录入 -> 报实发 -> 查留车指令（含待核与取舍）-> 失接改签。
 # 用法: BASE_URL=http://127.0.0.1:8000 ./examples/demo.sh
 set -euo pipefail
 BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
@@ -70,3 +70,49 @@ echo "== 场景 D：超出窗口的实发照实保留（G1001 实发 140 > 最�
 curl -sS -X POST "$BASE_URL/api/trips/G1001/actual" -H 'Content-Type: application/json' -d '{"minute": 140}' | show
 curl -sS "$BASE_URL/api/dispatch?current_minute=80" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({k:d[k] for k in ("overdue_trip_ids","review_connection_ids","kept_connection_ids","unkept_connection_ids","total_delay_minutes")}, ensure_ascii=False)); print(json.dumps([{k:t[k] for k in ("trip_id","status","suggested_departure","outside_plan_window")} for t in d["trips"]], ensure_ascii=False))'
+
+echo
+echo "== 场景 E：失接改签（含救援车录入、整组竞争、原样重放与改动退回） =="
+curl -sS -X PUT "$BASE_URL/api/night?force=true" -H 'Content-Type: application/json' -d '{
+  "trips": [
+    {"trip_id": "G1001", "planned_departure": 60, "latest_departure": 75},
+    {"trip_id": "G2001", "planned_departure": 68, "latest_departure": 120}
+  ],
+  "connections": [
+    {"connection_id": "C1", "from_trip_id": "G1001", "to_trip_id": "G2001", "min_transfer_minutes": 10}
+  ],
+  "rescues": [
+    {"rescue_id": "R1", "departure_minute": 95, "seats": 5},
+    {"rescue_id": "R2", "departure_minute": 115, "seats": 8}
+  ]
+}' > /dev/null
+# G1001 实发 60 -> 可登车 70；G2001 实发 65 < 70 -> C1 失接
+curl -sS -X POST "$BASE_URL/api/trips/G1001/actual" -H 'Content-Type: application/json' -d '{"minute": 60}' > /dev/null
+curl -sS -X POST "$BASE_URL/api/trips/G2001/actual" -H 'Content-Type: application/json' -d '{"minute": 65}' > /dev/null
+
+echo "-- 整组竞争：R1 仅 5 座，5 人组与两个 3 人组同抢，人数最大化选 5 人组 --"
+curl -sS -X POST "$BASE_URL/api/rebook" -H 'Content-Type: application/json' -d '{
+  "current_minute": 80,
+  "groups": [
+    {"group_id": "BIG", "connection_id": "C1", "headcount": 5, "eligible_rescue_ids": ["R1"]},
+    {"group_id": "S1",  "connection_id": "C1", "headcount": 3, "eligible_rescue_ids": ["R1", "R2"]},
+    {"group_id": "S2",  "connection_id": "C1", "headcount": 3, "eligible_rescue_ids": ["R1", "R2"]}
+  ]
+}' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps([{k:g[k] for k in ("group_id","status","rescue_id","reason")} for g in d["groups"]], ensure_ascii=False, indent=2)); print("余座:", d["rescue_remaining_seats"])'
+
+echo "-- BIG 原样重交：返回原改签，不新增占座 --"
+curl -sS -X POST "$BASE_URL/api/rebook" -H 'Content-Type: application/json' -d '{
+  "current_minute": 90,
+  "groups": [
+    {"group_id": "BIG", "connection_id": "C1", "headcount": 5, "eligible_rescue_ids": ["R1"]}
+  ]
+}' | python3 -c 'import json,sys; d=json.load(sys.stdin); print("applied:", d["applied"], "replayed:", d["replayed"], "去向:", d["groups"][0]["rescue_id"])'
+
+echo "-- BIG 改人数后重交：409 整批退回，占座不变 --"
+curl -sS -o /tmp/rebook_conflict.json -w "HTTP %{http_code}\n" -X POST "$BASE_URL/api/rebook" -H 'Content-Type: application/json' -d '{
+  "current_minute": 90,
+  "groups": [
+    {"group_id": "BIG", "connection_id": "C1", "headcount": 6, "eligible_rescue_ids": ["R1"]}
+  ]
+}'
+python3 -c 'import json; print(json.load(open("/tmp/rebook_conflict.json"))["detail"])'
